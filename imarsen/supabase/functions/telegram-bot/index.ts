@@ -60,12 +60,34 @@ const mainKb = {
   input_field_placeholder: "Нажми кнопку, чтобы получить талон",
 };
 
-// Постоянная кнопка-меню слева от поля ввода → открывает приложение (WebApp).
+// Кнопки «Приложение» слева от поля ввода больше нет: возвращаем обычное меню команд.
 async function setMenuButton(chatId: number) {
-  await tg("setChatMenuButton", {
-    chat_id: chatId,
-    menu_button: { type: "web_app", text: "Приложение", web_app: { url: WEBAPP_URL } },
-  });
+  await tg("setChatMenuButton", { chat_id: chatId, menu_button: { type: "default" } });
+}
+
+// /resetmenu (админ): убрать кнопку «Приложение» у всех, кто уже бывал в боте.
+// Раньше она ставилась каждому чату отдельно, поэтому и снимаем по одному.
+async function resetAllMenus(): Promise<number> {
+  await tg("setChatMenuButton", { menu_button: { type: "default" } });
+  const ids = new Set<number>();
+  for (const table of ["app_users", "rate_tickets", "rate_drafts"]) {
+    for (let from = 0; ; from += 1000) {
+      const { data } = await supabase.from(table).select("tg_user_id").range(from, from + 999);
+      for (const r of data || []) ids.add(Number(r.tg_user_id));
+      if (!data || data.length < 1000) break;
+    }
+  }
+  const list = [...ids];
+  for (let i = 0; i < list.length; i += 25) {
+    await Promise.all(list.slice(i, i + 25).map((id) =>
+      fetch(`${API}/setChatMenuButton`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ chat_id: id, menu_button: { type: "default" } }),
+      }).catch(() => null)
+    ));
+  }
+  return list.length;
 }
 
 // --- Вызов Telegram Bot API ---
@@ -907,6 +929,12 @@ async function handleCommand(cmd: string, chatId: number, from: any, arg = "", r
   switch (cmd) {
     case "/paid":
       return paidCommand(chatId, arg, rest);
+    case "/resetmenu": {
+      await send(chatId, "Убираю кнопку «Приложение» у всех… ⏳");
+      const n = await resetAllMenus();
+      await send(chatId, `Готово ✅ Кнопка «Приложение» убрана у ${n} человек.`);
+      return;
+    }
     case "/queue": {
       const { data } = await supabase.from("rate_tickets").select("*").in("status", ACTIVE).order("created_at");
       const rows = data || [];
