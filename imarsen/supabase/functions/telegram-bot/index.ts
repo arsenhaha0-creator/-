@@ -43,7 +43,7 @@ const SUPABASE_URL = Deno.env.get("SUPABASE_URL")!;
 const SERVICE_KEY = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!;
 // URL мини-приложения (сайт). Задаётся секретом WEBAPP_URL в Supabase -> Edge Functions.
 // Пока это существующий лендинг; позже поменяем на отдельный WebApp — просто сменив секрет.
-const WEBAPP_URL = Deno.env.get("WEBAPP_URL") ?? "https://imarsen.vercel.app";
+const WEBAPP_URL = Deno.env.get("WEBAPP_URL") ?? "https://imarsen-89-e062.vercel.app";
 // Ссылка на цифровой товар «ИИ-рейтинг» за 120₽ в Tribute. Не секрет: её видит каждый покупатель.
 // Можно переопределить секретом TRIBUTE_PRODUCT_LINK, не трогая код.
 const TRIBUTE_PRODUCT_LINK = Deno.env.get("TRIBUTE_PRODUCT_LINK") ?? "https://web.tribute.tg/p/NaS";

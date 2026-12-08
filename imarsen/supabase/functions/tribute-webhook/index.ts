@@ -25,7 +25,7 @@ const TRIBUTE_PRODUCT_ID = Number(Deno.env.get("TRIBUTE_PRODUCT_ID") ?? 0) || 0;
 // 120₽ в копейках — Tribute присылает сумму в минимальных единицах.
 const MIN_AMOUNT_KOPECKS = 120 * 100;
 const BOT_TOKEN = Deno.env.get("BOT_TOKEN")!;
-const WEBAPP_URL = (Deno.env.get("WEBAPP_URL") ?? "https://imarsen.vercel.app").replace(/\/+$/, "");
+const WEBAPP_URL = (Deno.env.get("WEBAPP_URL") ?? "https://imarsen-89-e062.vercel.app").replace(/\/+$/, "");
 const supabase = createClient(Deno.env.get("SUPABASE_URL")!, Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!);
 
 const enc = new TextEncoder();
