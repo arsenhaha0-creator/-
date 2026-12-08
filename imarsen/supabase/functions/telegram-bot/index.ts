@@ -3,7 +3,9 @@
 // Бесплатно, serverless: Telegram при каждом апдейте дёргает эту функцию.
 // Флоу пользователя: /start -> кнопка «Получить талон 🎫» -> прислал фото ->
 //   (тест-режим: талон сразу | платно: счёт 50⭐ -> оплата) -> номер в очереди.
-// Флоу блогера (админа): /queue /next /done /skip /clear /stats /soon /paid
+// ИИ-рейтинг: кнопка «📊 ИИ-рейтинг по фото» -> фото -> 100⭐ или 120₽ (Tribute) ->
+//   кнопка «Открыть рейтинг» (страница /rate?order=<id> мини-аппа).
+// Флоу блогера (админа): /queue /next /rate /done /skip /clear /stats /soon /paid
 //
 // Секреты (Supabase -> Edge Functions -> Secrets): BOT_TOKEN, WEBHOOK_SECRET.
 // SUPABASE_URL и SUPABASE_SERVICE_ROLE_KEY Supabase подставляет сам.
@@ -24,6 +26,16 @@ const ALLOWED_UPDATES = ["message", "callback_query", "pre_checkout_query", "my_
 
 const BTN_GET = "Мгновенный рейт⚡️";
 
+// Платный ИИ-рейтинг по фото (без стрима): 100⭐ или 120₽ через Tribute.
+// Рубли принимает Tribute: в его кабинете заведён цифровой товар за 120₽,
+// ссылка на него — TRIBUTE_PRODUCT_LINK ниже, оплату подтверждает функция
+// tribute-webhook. Пустая ссылка — кнопка рублёвой оплаты не показывается.
+const BTN_AI = "📊 ИИ-рейтинг по фото";
+const AI_RATE_STARS = 100;
+const AI_RATE_RUB = 120;
+// Сколько бот ждёт фото после нажатия кнопки, прежде чем снова считать фото талоном в очередь.
+const AI_PHOTO_WAIT_MS = 60 * 60 * 1000;
+
 // --- Секреты / окружение ---
 const BOT_TOKEN = Deno.env.get("BOT_TOKEN")!;
 const WEBHOOK_SECRET = Deno.env.get("WEBHOOK_SECRET") ?? "";
@@ -32,6 +44,9 @@ const SERVICE_KEY = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!;
 // URL мини-приложения (сайт). Задаётся секретом WEBAPP_URL в Supabase -> Edge Functions.
 // Пока это существующий лендинг; позже поменяем на отдельный WebApp — просто сменив секрет.
 const WEBAPP_URL = Deno.env.get("WEBAPP_URL") ?? "https://imarsen.vercel.app";
+// Ссылка на цифровой товар «ИИ-рейтинг» за 120₽ в Tribute. Не секрет: её видит каждый покупатель.
+// Можно переопределить секретом TRIBUTE_PRODUCT_LINK, не трогая код.
+const TRIBUTE_PRODUCT_LINK = Deno.env.get("TRIBUTE_PRODUCT_LINK") ?? "https://web.tribute.tg/p/NaS";
 
 const API = `https://api.telegram.org/bot${BOT_TOKEN}`;
 const supabase = createClient(SUPABASE_URL, SERVICE_KEY);
@@ -40,7 +55,7 @@ const ACTIVE = ["waiting", "serving"];
 // Reply-клавиатура: только «Мгновенный рейт». Приложение открывается нативной
 // кнопкой-меню слева от поля ввода (см. setMenuButton).
 const mainKb = {
-  keyboard: [[{ text: BTN_GET }]],
+  keyboard: [[{ text: BTN_GET }], [{ text: BTN_AI }]],
   resize_keyboard: true,
   input_field_placeholder: "Нажми кнопку, чтобы получить талон",
 };
@@ -151,6 +166,112 @@ async function currentServing() {
 // --- Обработка апдейта ---
 const isAdmin = (id: number) => ADMIN_IDS.includes(id);
 
+// Кнопка «📊 Рейт»: открывает страницу /rate мини-аппа с фото этого талона,
+// там лицо разбирается по 12 параметрам. Кнопки web_app Telegram разрешает
+// только в личке — админам бот пишет как раз туда.
+function rateButton(ticketId: number) {
+  const base = WEBAPP_URL.replace(/\/+$/, "");
+  return { text: "📊 Рейт", web_app: { url: `${base}/rate?ticket=${ticketId}` } };
+}
+
+// --- Платный ИИ-рейтинг по фото ---
+// Жизнь заказа описана в миграции 20261208120000_ai_rate_orders.sql.
+
+function aiResultButton(orderId: number) {
+  const base = WEBAPP_URL.replace(/\/+$/, "");
+  return { text: "📊 Открыть рейтинг", web_app: { url: `${base}/rate?order=${orderId}` } };
+}
+
+async function sendAiResult(chatId: number, orderId: number) {
+  await send(chatId,
+    "Оплата прошла ✅\n\nТвой ИИ-рейтинг готов — жми кнопку, разбор лица по 12 параметрам откроется прямо в Telegram 👇",
+    { reply_markup: { inline_keyboard: [[aiResultButton(orderId)]] } });
+}
+
+/**
+ * Заказ, в который пойдёт следующее фото: оплаченный без фото (оплата
+ * через Tribute пришла раньше фото) или свежий «new» после нажатия кнопки.
+ */
+async function getAiOrderAwaitingPhoto(userId: number) {
+  const { data } = await supabase.from("ai_rate_orders").select("*")
+    .eq("tg_user_id", userId).is("photo_file_id", null).in("status", ["paid", "new"])
+    .order("created_at", { ascending: false }).limit(5);
+  const rows = data || [];
+  const paid = rows.find((r: any) => r.status === "paid");
+  if (paid) return paid;
+  const fresh = rows.find((r: any) => r.status === "new" && Date.now() - Date.parse(r.created_at) < AI_PHOTO_WAIT_MS);
+  return fresh ?? null;
+}
+
+function parseAiPayload(payload: string) {
+  const m = /^airate:(\d+):(\d+)$/.exec(payload);
+  return m ? { orderId: Number(m[1]), userId: Number(m[2]) } : null;
+}
+
+async function onAiButton(from: any, chatId: number) {
+  const waiting = await getAiOrderAwaitingPhoto(from.id);
+  if (waiting?.status === "paid") {
+    await send(chatId, "Оплата уже есть ✅ Пришли <b>фото</b> — анфас, лицо целиком, при хорошем свете 📸", { reply_markup: mainKb });
+    return;
+  }
+  if (!waiting) await supabase.from("ai_rate_orders").insert({ tg_user_id: from.id, status: "new" });
+  await send(chatId,
+    "📊 <b>ИИ-рейтинг внешности</b>\n\n" +
+    "Нейросеть найдёт на лице 478 точек и разберёт его по 12 параметрам: наклон глаз, средняя зона, челюсть, губы, пропорции носа и рта и другие. Итог — балл из 10 и тир.\n\n" +
+    `Стоимость: <b>${AI_RATE_STARS}⭐</b> или <b>${AI_RATE_RUB}₽</b>.\n\n` +
+    "Пришли <b>фото</b>: анфас, лицо целиком, без очков, при хорошем свете 📸",
+    { reply_markup: mainKb });
+}
+
+async function onAiPhoto(from: any, chatId: number, order: any, photoFileId: string) {
+  if (order.status === "paid") {
+    await supabase.from("ai_rate_orders").update({ photo_file_id: photoFileId }).eq("id", order.id);
+    await sendAiResult(chatId, order.id);
+    return;
+  }
+  await supabase.from("ai_rate_orders").update({ photo_file_id: photoFileId, status: "unpaid" }).eq("id", order.id);
+
+  const inv = await tg("createInvoiceLink", {
+    title: "ИИ-рейтинг внешности",
+    description: "Разбор лица по 12 параметрам, балл из 10 и тир.",
+    payload: `airate:${order.id}:${from.id}`,
+    currency: "XTR",
+    prices: [{ label: "ИИ-рейтинг", amount: AI_RATE_STARS }],
+  });
+  const buttons: any[][] = [];
+  if (inv.ok) buttons.push([{ text: `Оплатить ${AI_RATE_STARS}⭐`, url: inv.result }]);
+  if (TRIBUTE_PRODUCT_LINK) {
+    buttons.push([{ text: `Оплатить ${AI_RATE_RUB}₽ (карта / СБП)`, url: TRIBUTE_PRODUCT_LINK }]);
+  }
+  await send(chatId,
+    "Фото получил 👌 Осталось оплатить — и рейтинг сразу откроется." +
+    (TRIBUTE_PRODUCT_LINK ? "\n\nОплата рублями идёт через Tribute — плати с этого же аккаунта Telegram." : ""),
+    { reply_markup: { inline_keyboard: buttons } });
+}
+
+async function onAiPayment(from: any, chatId: number, sp: any) {
+  const p = parseAiPayload(sp.invoice_payload || "");
+  if (!p) return;
+  const { data: updated } = await supabase.from("ai_rate_orders").update({
+    status: "paid",
+    paid_via: "stars",
+    amount: sp.total_amount,
+    currency: "XTR",
+    payment_ref: sp.telegram_payment_charge_id,
+    paid_at: new Date().toISOString(),
+  }).eq("id", p.orderId).eq("tg_user_id", from.id).eq("status", "unpaid").select("id");
+  if (!updated?.length) {
+    // Повтор того же апдейта или заказ уже оплачен — просто ещё раз даём кнопку.
+    const { data: o } = await supabase.from("ai_rate_orders").select("id, status").eq("id", p.orderId).maybeSingle();
+    if (o?.status !== "paid") {
+      console.error("airate payment for missing order", JSON.stringify(sp));
+      await send(chatId, "Оплата прошла, но заказ не нашёлся 😕 Напиши админу — разберёмся.");
+      return;
+    }
+  }
+  await sendAiResult(chatId, p.orderId);
+}
+
 // Оповестить админов о новом человеке в очереди (с его фото)
 async function notifyAdmins(ticket: any, photoFileId: string) {
   const caption =
@@ -160,7 +281,10 @@ async function notifyAdmins(ticket: any, photoFileId: string) {
     (ticket.comment ? `\n💬 ${esc(ticket.comment)}` : "");
   for (const adminId of ADMIN_IDS) {
     if (adminId === ticket.tg_user_id) continue; // не шлём тому, кто сам взял талон
-    await tg("sendPhoto", { chat_id: adminId, photo: photoFileId, parse_mode: "HTML", caption });
+    await tg("sendPhoto", {
+      chat_id: adminId, photo: photoFileId, parse_mode: "HTML", caption,
+      reply_markup: { inline_keyboard: [[rateButton(ticket.id)]] },
+    });
   }
 }
 
@@ -587,7 +711,14 @@ async function handleUpdate(update: any) {
     // Всё остальное (талоны) пропускаем как раньше, без проверок.
     const scan = parseScanPayload(payload);
     const sub = parseSubPayload(payload);
-    const ok = (scan === null || scan.userId === q.from.id) && (sub === null || sub.userId === q.from.id);
+    const ai = parseAiPayload(payload);
+    let ok = (scan === null || scan.userId === q.from.id) && (sub === null || sub.userId === q.from.id);
+    if (ai) {
+      // ИИ-рейтинг: счёт выписан на конкретного человека и конкретный неоплаченный заказ.
+      const { data: o } = await supabase.from("ai_rate_orders").select("status")
+        .eq("id", ai.orderId).eq("tg_user_id", q.from.id).maybeSingle();
+      ok = ai.userId === q.from.id && o?.status === "unpaid";
+    }
     await tg("answerPreCheckoutQuery", {
       pre_checkout_query_id: q.id,
       ok,
@@ -625,6 +756,11 @@ async function handleUpdate(update: any) {
   const from = msg.from;
 
   if (msg.refunded_payment) {
+    const rp = msg.refunded_payment;
+    if (parseAiPayload(rp.invoice_payload || "")) {
+      await supabase.from("ai_rate_orders").update({ status: "refunded" }).eq("payment_ref", rp.telegram_payment_charge_id);
+      return;
+    }
     if (parseSubPayload(msg.refunded_payment.invoice_payload || "")) await onSubRefund(msg.refunded_payment, from);
     else await relockScan(msg.refunded_payment);
     return;
@@ -639,6 +775,10 @@ async function handleUpdate(update: any) {
     }
     if (parseScanPayload(sp.invoice_payload || "")) {
       await unlockScan(from, chatId, sp);
+      return;
+    }
+    if (parseAiPayload(sp.invoice_payload || "")) {
+      await onAiPayment(from, chatId, sp);
       return;
     }
     const draft = await getDraft(from.id);
@@ -664,6 +804,9 @@ async function handleUpdate(update: any) {
   // Фото -> сохраняем черновик и просим комментарий
   if (msg.photo && msg.photo.length) {
     const photoFileId = msg.photo[msg.photo.length - 1].file_id; // самое крупное
+    // Ждём фото на ИИ-рейтинг — оно идёт туда, а не в очередь.
+    const aiOrder = await getAiOrderAwaitingPhoto(from.id);
+    if (aiOrder) return onAiPhoto(from, chatId, aiOrder, photoFileId);
     if (await getActiveTicket(from.id)) {
       await send(chatId, "У тебя уже есть активный талон 🎫 (посмотреть — /myticket)", { reply_markup: mainKb });
       return;
@@ -675,8 +818,12 @@ async function handleUpdate(update: any) {
 
   const text: string = (msg.text || "").trim();
 
+  if (text === BTN_AI) return onAiButton(from, chatId);
+
   // Кнопка «Получить талон»
   if (text === BTN_GET) {
+    // Передумал насчёт ИИ-рейтинга — следующее фото снова идёт в очередь.
+    await supabase.from("ai_rate_orders").delete().eq("tg_user_id", from.id).eq("status", "new");
     const existing = await getActiveTicket(from.id);
     if (existing) {
       if (existing.status === "serving") {
@@ -713,7 +860,8 @@ async function handleCommand(cmd: string, chatId: number, from: any, arg = "", r
       await send(chatId,
         "Устал ждать своей <b>очереди</b>?\n\n" +
         `Купи <b>мгновенный рейтинг</b> на стриме за ${TICKET_PRICE_STARS}⭐️\n\n` +
-        "Жми кнопку «<b>Мгновенный рейт</b>⚡️»",
+        "Жми кнопку «<b>Мгновенный рейт</b>⚡️»\n\n" +
+        `Или получи <b>ИИ-рейтинг по фото</b> прямо сейчас — ${AI_RATE_STARS}⭐ или ${AI_RATE_RUB}₽ 📊`,
         { reply_markup: mainKb });
       return;
     }
@@ -777,7 +925,7 @@ async function handleCommand(cmd: string, chatId: number, from: any, arg = "", r
           `\n\n/next — следующий · /done — закрыть`,
         reply_markup: {
           inline_keyboard: [
-            [{ text: "▶️ Следующий", callback_data: "adm_next" }],
+            [rateButton(nxt.id), { text: "▶️ Следующий", callback_data: "adm_next" }],
             [{ text: "📋 Очередь", callback_data: "adm_queue" }, { text: "💰 Стата", callback_data: "adm_stats" }],
           ],
         },
@@ -788,6 +936,17 @@ async function handleCommand(cmd: string, chatId: number, from: any, arg = "", r
         parse_mode: "HTML",
         text: "🔴 <b>Твоя очередь!</b> Ты сейчас на рейте — смотри стрим 👀",
       });
+      return;
+    }
+    case "/rate": {
+      // /rate — кнопка рейта для того, кто сейчас на рейте; /rate 867 — для талона #867.
+      const id = Number(arg);
+      const t = arg ? { id } : await currentServing();
+      if (!t || !Number.isSafeInteger(t.id) || t.id <= 0) {
+        await send(chatId, "Сейчас никто не на рейте. Укажи номер талона: /rate 867");
+        return;
+      }
+      await send(chatId, `Рейт талона #${t.id}:`, { reply_markup: { inline_keyboard: [[rateButton(t.id)]] } });
       return;
     }
     case "/done": {

@@ -5,6 +5,7 @@ import { useTelegramWebApp } from '@/hooks/useTelegramWebApp';
 import { ProfileProvider } from '@/hooks/useProfile';
 import { SoonScreen, soonEligible, fetchSoonFlag } from '@/components/SoonScreen';
 import Home from '@/pages/Home';
+import RatePage from '@/pages/RatePage';
 
 const VALID_ANCHOR = /^#[A-Za-z][\w-]*$/;
 
@@ -28,6 +29,17 @@ function ScrollManager() {
 }
 
 export default function App() {
+  // /rate — рейт на стриме для админов: отдельный экран без лендинга и заглушки Soon.
+  if (window.location.pathname.startsWith('/rate')) return <RateApp />;
+  return <MainApp />;
+}
+
+function RateApp() {
+  useTelegramWebApp();
+  return <RatePage />;
+}
+
+function MainApp() {
   useTelegramWebApp();
   // pending — ждём флаг из базы: сайт уже размыт, но заглушки ещё нет, чтобы
   // при выключенной Soon она не мелькала на каждом открытии.

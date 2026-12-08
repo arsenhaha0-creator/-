@@ -9,6 +9,8 @@
 //   { action: "sync" }                       -> upsert юзера + профиль со статой
 //   { action: "save_result", result: {...} } -> сохранить ИИ-рейтинг + профиль
 //   { action: "unlock_invoice", resultId }   -> ссылка на открытие скана (openInvoice)
+//   { action: "ticket_photo", ticketId }     -> фото из талона очереди (только админам, для /rate)
+//   { action: "order_photo", orderId }       -> фото оплаченного ИИ-рейтинга (владельцу; 402 — не оплачен)
 // Во всех случаях обязателен initData.
 //
 // Открытие скана (150⭐, со скидкой за друга 100⭐) показывает тир и закрытые
@@ -302,12 +304,77 @@ async function createUnlockInvoice(userId: number, resultId: number): Promise<st
   return j.result as string;
 }
 
+// --- Рейт на стриме: фото из талона для страницы /rate ---
+// Только для админов — те же ID, что ADMIN_IDS в telegram-bot/index.ts.
+// Меняешь там — поменяй и здесь.
+const ADMIN_IDS: number[] = [7256107332, 915335079];
+// Больше Telegram для фото и не отдаёт, но ограничим явно.
+const MAX_PHOTO_BYTES = 10 * 1024 * 1024;
+
+function toBase64(bytes: Uint8Array): string {
+  let s = "";
+  const CHUNK = 0x8000;
+  for (let i = 0; i < bytes.length; i += CHUNK) {
+    s += String.fromCharCode(...bytes.subarray(i, i + CHUNK));
+  }
+  return btoa(s);
+}
+
+async function ticketPhoto(ticketId: number) {
+  const { data: t } = await supabase
+    .from("rate_tickets")
+    .select("id, first_name, username, photo_file_id, comment, status, is_paid, amount_stars")
+    .eq("id", ticketId)
+    .maybeSingle();
+  if (!t || !t.photo_file_id) return null;
+
+  return {
+    ticket: {
+      id: t.id,
+      firstName: t.first_name,
+      username: t.username,
+      comment: t.comment,
+      status: t.status,
+      isPaid: t.is_paid,
+      amountStars: t.amount_stars,
+    },
+    // Фото не сохраняем — только отдаём админу в браузер.
+    photo: await downloadTgPhoto(t.photo_file_id),
+  };
+}
+
+/** Фото из Telegram по file_id — data:-URL для браузера. */
+async function downloadTgPhoto(fileId: string): Promise<string> {
+  const f = await (await fetch(
+    `https://api.telegram.org/bot${BOT_TOKEN}/getFile?file_id=${encodeURIComponent(fileId)}`,
+  )).json();
+  if (!f.ok || !f.result?.file_path) throw new Error(`getFile: ${JSON.stringify(f)}`);
+  const r = await fetch(`https://api.telegram.org/file/bot${BOT_TOKEN}/${f.result.file_path}`);
+  if (!r.ok) throw new Error(`download: ${r.status}`);
+  const bytes = new Uint8Array(await r.arrayBuffer());
+  if (bytes.length > MAX_PHOTO_BYTES) throw new Error("photo too large");
+  return `data:image/jpeg;base64,${toBase64(bytes)}`;
+}
+
+// --- Платный ИИ-рейтинг: фото заказа владельцу после оплаты (админам — любое) ---
+async function orderPhoto(userId: number, orderId: number) {
+  const { data: o } = await supabase
+    .from("ai_rate_orders")
+    .select("id, tg_user_id, photo_file_id, status")
+    .eq("id", orderId)
+    .maybeSingle();
+  if (!o || !o.photo_file_id) return { status: 404 as const };
+  if (Number(o.tg_user_id) !== userId && !ADMIN_IDS.includes(userId)) return { status: 403 as const };
+  if (o.status !== "paid" && !ADMIN_IDS.includes(userId)) return { status: 402 as const };
+  return { status: 200 as const, photo: await downloadTgPhoto(o.photo_file_id) };
+}
+
 // --- HTTP entrypoint ---
 Deno.serve(async (req: Request) => {
   if (req.method === "OPTIONS") return new Response("ok", { headers: CORS });
   if (req.method !== "POST") return json({ error: "method_not_allowed" }, 405);
 
-  let body: { action?: string; initData?: string; result?: IncomingResult; resultId?: unknown };
+  let body: { action?: string; initData?: string; result?: IncomingResult; resultId?: unknown; ticketId?: unknown; orderId?: unknown };
   try {
     body = await req.json();
   } catch {
@@ -318,6 +385,19 @@ Deno.serve(async (req: Request) => {
   if (!user) return json({ error: "unauthorized" }, 401);
 
   try {
+    if (body.action === "ticket_photo") {
+      if (!ADMIN_IDS.includes(user.id)) return json({ error: "forbidden" }, 403);
+      const ticketId = Number(body.ticketId);
+      if (!Number.isSafeInteger(ticketId)) return json({ error: "bad_ticket" }, 400);
+      const res = await ticketPhoto(ticketId);
+      return res ? json(res) : json({ error: "not_found" }, 404);
+    }
+    if (body.action === "order_photo") {
+      const orderId = Number(body.orderId);
+      if (!Number.isSafeInteger(orderId)) return json({ error: "bad_order" }, 400);
+      const res = await orderPhoto(user.id, orderId);
+      return res.status === 200 ? json({ photo: res.photo }) : json({ error: "order_" + res.status }, res.status);
+    }
     if (body.action === "unlock_invoice") {
       const resultId = Number(body.resultId);
       if (!Number.isSafeInteger(resultId)) return json({ error: "bad_result" }, 400);

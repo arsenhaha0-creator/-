@@ -40,7 +40,7 @@ export type Profile = {
 };
 
 async function call<T = Profile>(
-  action: 'sync' | 'save_result' | 'unlock_invoice',
+  action: 'sync' | 'save_result' | 'unlock_invoice' | 'ticket_photo' | 'order_photo',
   extra: Record<string, unknown> = {},
 ): Promise<T> {
   const initData = getTgInitData();
@@ -56,11 +56,31 @@ async function call<T = Profile>(
     body: JSON.stringify({ action, initData, ...extra }),
   });
 
-  if (!res.ok) throw new Error(`miniapp ${action} failed: ${res.status}`);
+  if (!res.ok) throw Object.assign(new Error(`miniapp ${action} failed: ${res.status}`), { status: res.status });
   return res.json() as Promise<T>;
 }
 
 export const syncProfile = () => call('sync');
+
+export type TicketPhoto = {
+  ticket: {
+    id: number;
+    firstName: string | null;
+    username: string | null;
+    comment: string | null;
+    status: string;
+    isPaid: boolean;
+    amountStars: number | null;
+  };
+  /** data:-URL с фото из талона. */
+  photo: string;
+};
+
+/** Фото из талона очереди для страницы /rate. Сервер отдаёт его только админам. */
+export const fetchTicketPhoto = (ticketId: number) => call<TicketPhoto>('ticket_photo', { ticketId });
+
+/** Фото оплаченного заказа ИИ-рейтинга. Сервер отдаёт его только владельцу после оплаты (402 — не оплачен). */
+export const fetchOrderPhoto = (orderId: number) => call<{ photo: string }>('order_photo', { orderId });
 
 /** Ссылка на оплату открытия скана для Telegram.WebApp.openInvoice. */
 export const createUnlockInvoice = (resultId: number) =>
