@@ -9,7 +9,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { FaceLandmarker, FilesetResolver } from '@mediapipe/tasks-vision';
 import { analyzeFace, type Point } from '@/utils/faceAnalyzer';
 import { buildRateRows, drawRateOverlay, totalFor, ROW_ORDER, ROW_SWATCH, type RateRow, type RowKey } from '@/utils/liveRate';
-import { fetchOrderPhoto, fetchTicketPhoto, type TicketPhoto } from '@/lib/miniapp';
+import { fetchOrderPhoto, fetchRateAccess, fetchTicketPhoto, type TicketPhoto } from '@/lib/miniapp';
 import { getTgInitData } from '@/hooks/useTelegramWebApp';
 
 const WASM_URL = 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.18/wasm';
@@ -60,7 +60,11 @@ export default function RatePage() {
   const ticketId = Number(params.get('ticket'));
   const orderId = Number(params.get('order'));
   // Ручной выбор фото — только на «голой» странице, не в заказе и не в талоне.
-  const manual = !params.has('ticket') && !params.has('order');
+  const manualPage = !params.has('ticket') && !params.has('order');
+  // Своё фото на «голой» странице — только админам бота, иначе платный рейтинг
+  // доставался бы бесплатно. Сервер сверяет Telegram ID по подписи initData.
+  const [access, setAccess] = useState<'checking' | 'admin' | 'denied'>(manualPage ? 'checking' : 'denied');
+  const manual = manualPage && access === 'admin';
   const [state, setState] = useState<State>({ kind: 'idle' });
   const [ticket, setTicket] = useState<TicketPhoto['ticket'] | null>(null);
   const [rows, setRows] = useState<RateRow[] | null>(null);
@@ -133,7 +137,7 @@ export default function RatePage() {
   useEffect(() => {
     if (!Number.isSafeInteger(ticketId) || ticketId <= 0) return;
     if (!getTgInitData()) {
-      setState({ kind: 'error', text: 'Фото из талона открывается только из Telegram (кнопка «Рейт» в боте). Здесь можно выбрать файл или вставить ссылку.' });
+      setState({ kind: 'error', text: 'Фото из талона открывается только из Telegram (кнопка «Рейт» в боте).' });
       return;
     }
     let alive = true;
@@ -187,14 +191,30 @@ export default function RatePage() {
     };
   }, [orderId, analyze]);
 
-  // ?src=<ссылка> — сразу проанализировать картинку по ссылке.
+  // Проверка: админ ли открыл «голую» страницу.
+  useEffect(() => {
+    if (!manualPage) return;
+    if (!getTgInitData()) {
+      setAccess('denied');
+      return;
+    }
+    let alive = true;
+    fetchRateAccess()
+      .then((r) => alive && setAccess(r.admin ? 'admin' : 'denied'))
+      .catch(() => alive && setAccess('denied'));
+    return () => {
+      alive = false;
+    };
+  }, [manualPage]);
+
+  // ?src=<ссылка> — сразу проанализировать картинку по ссылке (только админу).
   useEffect(() => {
     const src = params.get('src');
-    if (src) {
+    if (src && manual) {
       setUrl(src);
       void analyze(src);
     }
-  }, [params, analyze]);
+  }, [params, analyze, manual]);
 
   const onFile = (f: File | undefined) => {
     if (!f) return;
@@ -257,6 +277,19 @@ export default function RatePage() {
             </div>
           </form>
         </div>
+
+        {manualPage && access === 'checking' && (
+          <div className="rounded bg-neutral-900 p-4 text-neutral-300">⏳ Проверяю доступ…</div>
+        )}
+        {manualPage && access === 'denied' && (
+          <div className="rounded bg-neutral-900 p-4 text-neutral-200">
+            ИИ-рейтинг по фото делается в боте{' '}
+            <a href="https://t.me/imarsenbot" className="text-sky-400 underline">
+              @imarsenbot
+            </a>{' '}
+            — кнопка «📊 ИИ-рейтинг по фото», 100⭐ или 120₽.
+          </div>
+        )}
 
         {state.kind === 'loading' && <div className="rounded bg-neutral-900 p-4 text-neutral-300">⏳ {state.text}</div>}
         {state.kind === 'error' && <div className="rounded bg-red-950/60 p-4 text-red-200">{state.text}</div>}

@@ -11,6 +11,7 @@
 //   { action: "unlock_invoice", resultId }   -> ссылка на открытие скана (openInvoice)
 //   { action: "ticket_photo", ticketId }     -> фото из талона очереди (только админам, для /rate)
 //   { action: "order_photo", orderId }       -> фото оплаченного ИИ-рейтинга (владельцу; 402 — не оплачен)
+//   { action: "rate_access" }                -> { admin } — можно ли грузить своё фото на /rate
 // Во всех случаях обязателен initData.
 //
 // Открытие скана (150⭐, со скидкой за друга 100⭐) показывает тир и закрытые
@@ -385,6 +386,8 @@ Deno.serve(async (req: Request) => {
   if (!user) return json({ error: "unauthorized" }, 401);
 
   try {
+    // Ручная загрузка фото на /rate — только админам.
+    if (body.action === "rate_access") return json({ admin: ADMIN_IDS.includes(user.id) });
     if (body.action === "ticket_photo") {
       if (!ADMIN_IDS.includes(user.id)) return json({ error: "forbidden" }, 403);
       const ticketId = Number(body.ticketId);

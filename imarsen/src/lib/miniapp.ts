@@ -40,7 +40,7 @@ export type Profile = {
 };
 
 async function call<T = Profile>(
-  action: 'sync' | 'save_result' | 'unlock_invoice' | 'ticket_photo' | 'order_photo',
+  action: 'sync' | 'save_result' | 'unlock_invoice' | 'ticket_photo' | 'order_photo' | 'rate_access',
   extra: Record<string, unknown> = {},
 ): Promise<T> {
   const initData = getTgInitData();
@@ -81,6 +81,9 @@ export const fetchTicketPhoto = (ticketId: number) => call<TicketPhoto>('ticket_
 
 /** Фото оплаченного заказа ИИ-рейтинга. Сервер отдаёт его только владельцу после оплаты (402 — не оплачен). */
 export const fetchOrderPhoto = (orderId: number) => call<{ photo: string }>('order_photo', { orderId });
+
+/** Можно ли грузить своё фото на /rate: только админам бота. */
+export const fetchRateAccess = () => call<{ admin: boolean }>('rate_access');
 
 /** Ссылка на оплату открытия скана для Telegram.WebApp.openInvoice. */
 export const createUnlockInvoice = (resultId: number) =>

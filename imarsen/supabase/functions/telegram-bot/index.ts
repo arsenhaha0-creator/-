@@ -229,6 +229,19 @@ async function onAiPhoto(from: any, chatId: number, order: any, photoFileId: str
     await sendAiResult(chatId, order.id);
     return;
   }
+  // Админ проверяет путь зрителя бесплатно: заказ сразу оплачен с пометкой admin.
+  if (isAdmin(from.id)) {
+    await supabase.from("ai_rate_orders").update({
+      photo_file_id: photoFileId,
+      status: "paid",
+      paid_via: "admin",
+      amount: 0,
+      paid_at: new Date().toISOString(),
+    }).eq("id", order.id);
+    await send(chatId, "Ты админ — оплата пропущена 🛠 Так рейтинг увидит зритель после оплаты 👇",
+      { reply_markup: { inline_keyboard: [[aiResultButton(order.id)]] } });
+    return;
+  }
   await supabase.from("ai_rate_orders").update({ photo_file_id: photoFileId, status: "unpaid" }).eq("id", order.id);
 
   const inv = await tg("createInvoiceLink", {
