@@ -1,6 +1,6 @@
 // IMARSEN — вебхук Tribute: оплата ИИ-рейтинга рублями (Supabase Edge Function).
 //
-// В кабинете Tribute заведён цифровой товар «ИИ-рейтинг» за 120₽. Покупатель
+// В кабинете Tribute заведён цифровой товар «ИИ-рейтинг» за 100₽. Покупатель
 // платит в мини-аппе Tribute, Tribute шлёт сюда POST с событием
 // new_digital_product. Мы проверяем подпись, находим заказ этого человека в
 // ai_rate_orders и отмечаем его оплаченным, а бот присылает кнопку рейтинга.
@@ -10,11 +10,11 @@
 //
 // Секреты (Supabase -> Edge Functions -> Secrets):
 //   TRIBUTE_API_KEY    — ключ из Tribute (Настройки -> API Keys), им подписаны вебхуки
-//   TRIBUTE_PRODUCT_ID — необязательно: числовой ID товара за 120₽. В ссылке
+//   TRIBUTE_PRODUCT_ID — необязательно: числовой ID товара за 100₽. В ссылке
 //                        web.tribute.tg/p/NaS его нет — он приходит в вебхуке
 //                        и пишется в лог («tribute purchase product_id=…»).
 //                        Пока не задан, засчитывается любая покупка цифрового
-//                        товара от 120₽. Если у тебя в Tribute несколько
+//                        товара от 100₽. Если у тебя в Tribute несколько
 //                        цифровых товаров — обязательно задай.
 //   BOT_TOKEN          — токен бота, чтобы написать покупателю
 // SUPABASE_URL и SUPABASE_SERVICE_ROLE_KEY Supabase подставляет сам.
@@ -22,8 +22,8 @@ import { createClient } from "jsr:@supabase/supabase-js@2";
 
 const TRIBUTE_API_KEY = Deno.env.get("TRIBUTE_API_KEY") ?? "";
 const TRIBUTE_PRODUCT_ID = Number(Deno.env.get("TRIBUTE_PRODUCT_ID") ?? 0) || 0;
-// 120₽ в копейках — Tribute присылает сумму в минимальных единицах.
-const MIN_AMOUNT_KOPECKS = 120 * 100;
+// 100₽ в копейках — Tribute присылает сумму в минимальных единицах.
+const MIN_AMOUNT_KOPECKS = 100 * 100;
 const BOT_TOKEN = Deno.env.get("BOT_TOKEN")!;
 const WEBAPP_URL = (Deno.env.get("WEBAPP_URL") ?? "https://imarsen-89-e062.vercel.app").replace(/\/+$/, "");
 const supabase = createClient(Deno.env.get("SUPABASE_URL")!, Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!);
