@@ -218,7 +218,7 @@ export default function RatePage() {
     <div className="min-h-screen bg-[#141416] text-neutral-100 p-3 sm:p-5 font-sans">
       <div className="mx-auto max-w-5xl space-y-4">
         <header className="flex flex-wrap items-baseline justify-between gap-2">
-          <h1 className="text-xl font-semibold">📊 ИИ-рейтинг внешности</h1>
+          <h1 className="text-xl font-semibold text-neutral-100">📊 ИИ-рейтинг внешности</h1>
           {ticket && (
             <div className="text-sm text-neutral-400">
               Талон #{ticket.id} · {ticket.firstName || 'Гость'}
