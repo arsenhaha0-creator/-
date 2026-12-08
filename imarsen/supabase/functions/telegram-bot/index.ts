@@ -24,7 +24,9 @@ const NOTIFY_NEW_SUBSCRIBERS = true; // слать админам «новый �
 // Апдейты, которые боту нужны. chat_join_request Telegram по умолчанию не шлёт.
 const ALLOWED_UPDATES = ["message", "callback_query", "pre_checkout_query", "my_chat_member", "chat_join_request"];
 
-const BTN_GET = "Мгновенный рейт⚡️";
+const BTN_GET = "Рейт без очереди⚡️";
+// Старое название кнопки: у кого клавиатура ещё старая, нажатие тоже работает.
+const BTN_GET_OLD = "Мгновенный рейт⚡️";
 
 // Платный ИИ-рейтинг по фото (без стрима): 100⭐ или 100₽ через Tribute.
 // Рубли принимает Tribute: в его кабинете заведён цифровой товар за 100₽,
@@ -52,7 +54,7 @@ const API = `https://api.telegram.org/bot${BOT_TOKEN}`;
 const supabase = createClient(SUPABASE_URL, SERVICE_KEY);
 
 const ACTIVE = ["waiting", "serving"];
-// Reply-клавиатура: только «Мгновенный рейт». Приложение открывается нативной
+// Reply-клавиатура: «Рейт без очереди» и «ИИ-рейтинг». Приложение открывается нативной
 // кнопкой-меню слева от поля ввода (см. setMenuButton).
 const mainKb = {
   keyboard: [[{ text: BTN_GET }], [{ text: BTN_AI }]],
@@ -856,7 +858,7 @@ async function handleUpdate(update: any) {
   if (text === BTN_AI) return onAiButton(from, chatId);
 
   // Кнопка «Получить талон»
-  if (text === BTN_GET) {
+  if (text === BTN_GET || text === BTN_GET_OLD) {
     // Передумал насчёт ИИ-рейтинга — следующее фото снова идёт в очередь.
     await supabase.from("ai_rate_orders").delete().eq("tg_user_id", from.id).eq("status", "new");
     const existing = await getActiveTicket(from.id);
@@ -882,7 +884,7 @@ async function handleUpdate(update: any) {
   }
 
   // Прочее
-  await send(chatId, "Жми «Мгновенный рейт⚡️» и пришли фото 📸", { reply_markup: mainKb });
+  await send(chatId, "Жми «Рейт без очереди⚡️» и пришли фото 📸", { reply_markup: mainKb });
 }
 
 async function handleCommand(cmd: string, chatId: number, from: any, arg = "", rest = "") {
@@ -894,8 +896,8 @@ async function handleCommand(cmd: string, chatId: number, from: any, arg = "", r
       await setMenuButton(chatId);
       await send(chatId,
         "Устал ждать своей <b>очереди</b>?\n\n" +
-        `Купи <b>мгновенный рейтинг</b> на стриме за ${TICKET_PRICE_STARS}⭐️\n\n` +
-        "Жми кнопку «<b>Мгновенный рейт</b>⚡️»\n\n" +
+        `Купи <b>рейт без очереди</b> на стриме за ${TICKET_PRICE_STARS}⭐️\n\n` +
+        "Жми кнопку «<b>Рейт без очереди</b>⚡️»\n\n" +
         `Или получи <b>ИИ-рейтинг по фото</b> прямо сейчас — ${AI_RATE_STARS}⭐ или ${AI_RATE_RUB}₽ 📊`,
         { reply_markup: mainKb });
       return;
@@ -905,7 +907,7 @@ async function handleCommand(cmd: string, chatId: number, from: any, arg = "", r
       return;
     case "/myticket": {
       const t = await getActiveTicket(from.id);
-      if (!t) { await send(chatId, "Активного талона нет. Жми «Мгновенный рейт⚡️»."); return; }
+      if (!t) { await send(chatId, "Активного талона нет. Жми «Рейт без очереди⚡️»."); return; }
       if (t.status === "serving") { await send(chatId, "Ты сейчас на рейте 🔴"); return; }
       const pos = await positionInQueue(t.id);
       await send(chatId, `🎫 Талон <b>#${t.id}</b>. Позиция: <b>${pos}</b>.`);
