@@ -313,7 +313,7 @@ export default function RatePage() {
                 <div className="text-right">
                   <div className="text-2xl font-bold text-amber-400">{total.tier.short}</div>
                   <div className="text-sm text-neutral-400">
-                    {total.tier.label} · {total.points} из {total.maxPoints} очков
+                    {total.tier.label} · штраф −{total.penalty.toFixed(1)} от потолка 9.0
                   </div>
                 </div>
               </div>

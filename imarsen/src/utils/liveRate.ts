@@ -8,13 +8,11 @@ import {
   SEVERITIES,
   formatNorm,
   formatValue,
-  tierFor,
   verdictFor,
   type MetricKey,
   type Metrics,
   type Point,
   type Severity,
-  type Tier,
 } from './faceAnalyzer';
 
 /** Точки, которых нет в IDX анализатора. */
@@ -80,6 +78,8 @@ export type RateRow = {
   /** null — строка справочная и в балл не входит. */
   severity: Severity | null;
   points: number | null;
+  /** На сколько ступеней замер ушёл за норму (дробно). null — строка справочная. */
+  deviation: number | null;
 };
 
 /** Порядок строк — как на скрине. */
@@ -157,6 +157,7 @@ function rateExtra(key: ExtraKey, value: number): RateRow {
     ideal,
     severity,
     points: SEVERITIES[severity].points,
+    deviation: gap / norm.step,
   };
 }
 
@@ -337,6 +338,7 @@ export function buildRateRows(m: Metrics, lm: Point[], aspect: number, img: Imag
       ideal: formatNorm(key),
       severity: r.severity,
       points: r.points,
+      deviation: r.deviation,
     };
   };
   const { lowerThird, palpebral, midface } = measureExtras(lm, ar);
@@ -356,26 +358,76 @@ export function buildRateRows(m: Metrics, lm: Point[], aspect: number, img: Imag
         ideal: '—',
         severity: null,
         points: null,
+        deviation: null,
       };
     return fromAnalyzer(key);
   });
   return { rows, lowerThird, palpebral, midface, eyeColor, hairlineY };
 }
 
-// Шкала очков та же, что в анализаторе: +2 … −3 за строку.
-const MAX_P = SEVERITIES[0].points;
-const MIN_P = SEVERITIES[SEVERITIES.length - 1].points;
+/**
+ * Итоговый балл — от потолка вниз штрафами.
+ *
+ * Раньше «в норме» давало +2, а «слегка» +1, и лицо с половиной мелких
+ * недочётов выходило в Chad. Теперь:
+ * - потолок 9.0: по одной геометрии лица не видно кожи, волос, жира, роста,
+ *   так что 10 по фото не бывает;
+ * - штраф плавный по отклонению d (в ступенях нормы): любой выход за норму
+ *   уже стоит заметно (корень), а далеко за нормой растёт быстро (квадрат);
+ * - один сильно провальный параметр тянет вниз дополнительно (failo):
+ *   его не перекрыть остальными;
+ * - штрафы приводятся к 11 параметрам, чтобы снятые галочки не завышали балл.
+ *
+ * Калибровка (d по середине ступени: слегка 0.5, заметно 1.5, сильно 2.5):
+ * 6 идеально, 3 слегка, 1 заметно, 1 сильно — 6.0 (LHTN); всё «слегка» —
+ * 5.3 (MTN); 4 идеально, 4 слегка, 2 заметно, 1 сильно — 5.0; идеальная
+ * геометрия — 9.0.
+ */
+const CEILING = 9;
+const FULL_ROWS = 11;
+const penaltyOf = (d: number) => (d <= 0 ? 0 : Math.min(2.5, 0.45 * Math.sqrt(d) + 0.08 * d * d));
+const FAILO_FROM = 1.2; // штраф строки, после которого она считается провальной
+const FAILO_WEIGHT = 0.5;
 
-export type RateTotal = { points: number; maxPoints: number; overall: number; score10: number; tier: Tier; count: number };
+/** Шкала тиров по баллу из 10: LLTN … HHTN, дальше Chadlite и Chad. */
+export type RateTier = { from: number; short: string; label: string };
+export const RATE_TIERS: RateTier[] = [
+  { from: 0, short: 'SUB3', label: 'Sub-3' },
+  { from: 2, short: 'SUB5', label: 'Sub-5' },
+  { from: 3, short: 'LLTN', label: 'Low Low-Tier Normie' },
+  { from: 3.5, short: 'LTN', label: 'Low-Tier Normie' },
+  { from: 4, short: 'HLTN', label: 'High Low-Tier Normie' },
+  { from: 4.5, short: 'LMTN', label: 'Low Mid-Tier Normie' },
+  { from: 5, short: 'MTN', label: 'Mid-Tier Normie' },
+  { from: 5.5, short: 'HMTN', label: 'High Mid-Tier Normie' },
+  { from: 6, short: 'LHTN', label: 'Low High-Tier Normie' },
+  { from: 6.5, short: 'HTN', label: 'High-Tier Normie' },
+  { from: 7, short: 'HHTN', label: 'High High-Tier Normie' },
+  { from: 7.5, short: 'CHADLITE', label: 'Chadlite' },
+  { from: 8, short: 'CHAD', label: 'Chad' },
+  { from: 8.75, short: 'ADAM', label: 'True Adam' },
+];
+
+export function rateTierFor(score10: number): RateTier {
+  let t = RATE_TIERS[0];
+  for (const x of RATE_TIERS) if (score10 >= x.from) t = x;
+  return t;
+}
+
+export type RateTotal = { penalty: number; score10: number; tier: RateTier; count: number };
 
 /** Итог по включённым строкам. Справочные строки (цвет глаз) не считаются. */
 export function totalFor(rows: RateRow[], enabled: Set<RowKey>): RateTotal | null {
-  const rated = rows.filter((r) => enabled.has(r.key) && r.points !== null);
+  const rated = rows.filter((r) => enabled.has(r.key) && r.deviation !== null);
   if (!rated.length) return null;
   const n = rated.length;
-  const points = rated.reduce((s, r) => s + (r.points as number), 0);
-  const overall = Math.max(0, Math.min(1, (points - MIN_P * n) / ((MAX_P - MIN_P) * n)));
-  return { points, maxPoints: MAX_P * n, overall, score10: overall * 10, tier: tierFor(overall), count: n };
+  const pens = rated.map((r) => penaltyOf(r.deviation as number));
+  const worst = Math.max(...pens);
+  const sum = pens.reduce((s, p) => s + p, 0) * (FULL_ROWS / n);
+  const failo = Math.max(0, worst - FAILO_FROM) * FAILO_WEIGHT;
+  const penalty = sum + failo;
+  const score10 = Math.max(0, Math.min(CEILING, CEILING - penalty));
+  return { penalty, score10, tier: rateTierFor(score10), count: n };
 }
 
 
