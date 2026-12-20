@@ -1,9 +1,13 @@
-// IMARSEN — вебхук Tribute: оплата ИИ-рейтинга рублями (Supabase Edge Function).
+// IMARSEN — вебхук Tribute: оплата рублями (Supabase Edge Function).
 //
 // В кабинете Tribute заведён цифровой товар «ИИ-рейтинг» за 100₽. Покупатель
 // платит в мини-аппе Tribute, Tribute шлёт сюда POST с событием
 // new_digital_product. Мы проверяем подпись, находим заказ этого человека в
 // ai_rate_orders и отмечаем его оплаченным, а бот присылает кнопку рейтинга.
+//
+// Второй товар — «Рейт без очереди» за 80₽: оплата пишется в rate_ticket_payments,
+// и человек получает талон в очередь на стрим (сразу, если фото уже прислал).
+// Товары различаем по ID, а пока он не задан — по цене: ровно 80₽ — талон, от 100₽ — ИИ.
 //
 // Деплой: verify_jwt = false (Tribute не знает ключей Supabase, защита — подпись).
 // URL функции вписать в Tribute: Настройки -> API Keys -> Webhook URL.
@@ -16,6 +20,7 @@
 //                        Пока не задан, засчитывается любая покупка цифрового
 //                        товара от 100₽. Если у тебя в Tribute несколько
 //                        цифровых товаров — обязательно задай.
+//   TRIBUTE_TICKET_PRODUCT_ID — необязательно: то же для товара за 80₽.
 //   BOT_TOKEN          — токен бота, чтобы написать покупателю
 // SUPABASE_URL и SUPABASE_SERVICE_ROLE_KEY Supabase подставляет сам.
 import { createClient } from "jsr:@supabase/supabase-js@2";
@@ -24,6 +29,10 @@ const TRIBUTE_API_KEY = Deno.env.get("TRIBUTE_API_KEY") ?? "";
 const TRIBUTE_PRODUCT_ID = Number(Deno.env.get("TRIBUTE_PRODUCT_ID") ?? 0) || 0;
 // 100₽ в копейках — Tribute присылает сумму в минимальных единицах.
 const MIN_AMOUNT_KOPECKS = 100 * 100;
+// «Рейт без очереди»: цена товара должна совпадать с TICKET_PRICE_RUB в telegram-bot.
+const TRIBUTE_TICKET_PRODUCT_ID = Number(Deno.env.get("TRIBUTE_TICKET_PRODUCT_ID") ?? 0) || 0;
+const TICKET_AMOUNT_KOPECKS = 80 * 100;
+const ADMIN_IDS: number[] = [7256107332, 915335079]; // те же, что в telegram-bot
 const BOT_TOKEN = Deno.env.get("BOT_TOKEN")!;
 const WEBAPP_URL = (Deno.env.get("WEBAPP_URL") ?? "https://imarsen-89-e062.vercel.app").replace(/\/+$/, "");
 const supabase = createClient(Deno.env.get("SUPABASE_URL")!, Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!);
@@ -67,10 +76,94 @@ async function tg(method: string, payload: Record<string, unknown>) {
   return j;
 }
 
+const esc = (s: string) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+
+// Ключ оплаты: id покупки, если Tribute его пришлёт, иначе покупатель + время события.
+function paymentRef(body: any): string {
+  const p = body.payload ?? {};
+  return `tribute:${p.purchase_id ?? p.id ?? `${Number(p.telegram_user_id)}:${body.created_at}`}`;
+}
+
+function isTicketPurchase(p: any): boolean {
+  const productId = Number(p.product_id);
+  if (TRIBUTE_TICKET_PRODUCT_ID) return productId === TRIBUTE_TICKET_PRODUCT_ID;
+  if (TRIBUTE_PRODUCT_ID && productId === TRIBUTE_PRODUCT_ID) return false;
+  return String(p.currency ?? "").toUpperCase() === "RUB" && Number(p.amount) === TICKET_AMOUNT_KOPECKS;
+}
+
+// «Рейт без очереди» за 80₽: записать оплату и, если фото уже есть, сразу выдать талон.
+async function onTicketPurchase(body: any) {
+  const p = body.payload ?? {};
+  const userId = Number(p.telegram_user_id);
+  if (!Number.isSafeInteger(userId) || userId <= 0) {
+    console.error("tribute: нет telegram_user_id", JSON.stringify(body));
+    return;
+  }
+  const ref = paymentRef(body);
+  const { error } = await supabase.from("rate_ticket_payments").insert({
+    payment_ref: ref,
+    tg_user_id: userId,
+    amount: Number(p.amount) || 0,
+    currency: String(p.currency ?? "").toUpperCase(),
+  });
+  if (error) {
+    if (error.code !== "23505") throw error;
+    // Повтор вебхука. Талон уже выдан — делать нечего; не выдан (в прошлый раз упали) — пробуем ещё.
+    const { data: old, error: oldErr } = await supabase.from("rate_ticket_payments")
+      .select("used_at").eq("payment_ref", ref).maybeSingle();
+    if (oldErr) throw oldErr;
+    if (old?.used_at) return;
+  }
+
+  const { data: rows, error: redeemErr } = await supabase.rpc("redeem_ticket_payment", { p_user_id: userId });
+  if (redeemErr) throw redeemErr;
+  const t = rows?.[0];
+  if (!t) {
+    const { data: active } = await supabase.from("rate_tickets").select("id")
+      .eq("tg_user_id", userId).in("status", ["waiting", "serving"]).limit(1);
+    if (active?.length) {
+      await tg("sendMessage", {
+        chat_id: userId,
+        parse_mode: "HTML",
+        text: `Оплата прошла ✅\n\nУ тебя уже есть активный талон <b>#${active[0].id}</b>, поэтому эта оплата сохранена на следующий рейт: после эфира просто пришли новое фото.`,
+      });
+      return;
+    }
+    // Начатый, но не оплаченный ИИ-рейтинг убираем, иначе следующее фото ушло бы туда.
+    await supabase.from("ai_rate_orders").delete().eq("tg_user_id", userId).eq("status", "new");
+    await tg("sendMessage", {
+      chat_id: userId,
+      parse_mode: "HTML",
+      text: "Оплата прошла ✅\n\nТеперь пришли сюда <b>фото</b>, которое будем рейтить на стриме 📸",
+    });
+    return;
+  }
+
+  const { data: queue } = await supabase.from("rate_tickets").select("id").eq("status", "waiting").order("created_at");
+  const pos = (queue ?? []).findIndex((r: any) => r.id === t.id) + 1;
+  await tg("sendMessage", {
+    chat_id: userId,
+    parse_mode: "HTML",
+    text: `Оплата прошла ✅\n\n🎫 VIP-талон <b>#${t.id}</b> твой!\nПозиция в очереди: <b>${pos}</b>.\n\nЖди вызова в прямом эфире 🔴`,
+  });
+  const name = esc(t.first_name || "Гость") + (t.username ? ` (@${esc(t.username)})` : "");
+  for (const adminId of ADMIN_IDS) {
+    if (adminId === userId) continue;
+    await tg("sendPhoto", {
+      chat_id: adminId,
+      photo: t.photo_file_id,
+      parse_mode: "HTML",
+      caption: `🔔 <b>Новый в очереди</b>\nТалон #${t.id} · ${name}\nОплачено ${t.amount_rub / 100}₽`,
+      reply_markup: { inline_keyboard: [[{ text: "📊 Рейт", web_app: { url: `${WEBAPP_URL}/rate?ticket=${t.id}` } }]] },
+    });
+  }
+}
+
 async function onPurchase(body: any) {
   const p = body.payload ?? {};
   const userId = Number(p.telegram_user_id);
   console.log(`tribute purchase product_id=${p.product_id} amount=${p.amount} ${p.currency}`);
+  if (isTicketPurchase(p)) return onTicketPurchase(body);
   if (TRIBUTE_PRODUCT_ID) {
     if (Number(p.product_id) !== TRIBUTE_PRODUCT_ID) {
       console.log("tribute: другой товар, пропускаю");
@@ -86,8 +179,7 @@ async function onPurchase(body: any) {
     return;
   }
 
-  // Ключ оплаты: id покупки, если Tribute его пришлёт, иначе покупатель + время события.
-  const ref = `tribute:${p.purchase_id ?? p.id ?? `${userId}:${body.created_at}`}`;
+  const ref = paymentRef(body);
   const { data: dup } = await supabase.from("ai_rate_orders").select("id").eq("payment_ref", ref).maybeSingle();
   if (dup) return; // повтор вебхука
 

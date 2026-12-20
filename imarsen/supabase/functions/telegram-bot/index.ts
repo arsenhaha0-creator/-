@@ -2,7 +2,7 @@
 //
 // Бесплатно, serverless: Telegram при каждом апдейте дёргает эту функцию.
 // Флоу пользователя: /start -> кнопка «Получить талон 🎫» -> прислал фото ->
-//   (тест-режим: талон сразу | платно: счёт 50⭐ -> оплата) -> номер в очереди.
+//   (тест-режим: талон сразу | платно: 50⭐ или 80₽ через Tribute) -> номер в очереди.
 // ИИ-рейтинг: кнопка «📊 ИИ-рейтинг по фото» -> фото -> 100⭐ или 100₽ (Tribute) ->
 //   кнопка «Открыть рейтинг» (страница /rate?order=<id> мини-аппа).
 // Флоу блогера (админа): /queue /next /rate /done /skip /clear /stats /soon /paid
@@ -14,6 +14,7 @@ import { createClient } from "jsr:@supabase/supabase-js@2";
 // --- Конфиг (не секретный; меняется передеплоем) ---
 const PAID_MODE = true; // false = тест (талон бесплатно), true = оплата звёздами
 const TICKET_PRICE_STARS = 50; // цена талона в звёздах
+const TICKET_PRICE_RUB = 80; // цена талона в рублях (товар в Tribute, та же цена — в tribute-webhook)
 const ADMIN_IDS: number[] = [7256107332, 915335079]; // Telegram ID блогера/админов
 
 // Платная группа (с темами): подписка звёздами через бота, см. «Платная группа» ниже.
@@ -49,6 +50,9 @@ const WEBAPP_URL = Deno.env.get("WEBAPP_URL") ?? "https://imarsen-89-e062.vercel
 // Ссылка на цифровой товар «ИИ-рейтинг» за 100₽ в Tribute. Не секрет: её видит каждый покупатель.
 // Можно переопределить секретом TRIBUTE_PRODUCT_LINK, не трогая код.
 const TRIBUTE_PRODUCT_LINK = Deno.env.get("TRIBUTE_PRODUCT_LINK") ?? "https://web.tribute.tg/p/NaS";
+// Ссылка на второй товар Tribute — «Рейт без очереди» за 80₽. Пусто — рублёвая оплата талона не показывается.
+const TRIBUTE_TICKET_LINK = Deno.env.get("TRIBUTE_TICKET_LINK") ?? "";
+const TICKET_PRICE_TEXT = `${TICKET_PRICE_STARS}⭐️` + (TRIBUTE_TICKET_LINK ? ` или ${TICKET_PRICE_RUB}₽` : "");
 
 const API = `https://api.telegram.org/bot${BOT_TOKEN}`;
 const supabase = createClient(SUPABASE_URL, SERVICE_KEY);
@@ -173,6 +177,23 @@ async function createTicket(u: any, photoFileId: string, isPaid: boolean,
   if (error) throw error;
   return data;
 }
+
+// Есть ли оплата через Tribute, по которой талон ещё не выдан.
+async function hasTicketCredit(userId: number): Promise<boolean> {
+  const { data } = await supabase.from("rate_ticket_payments").select("payment_ref")
+    .eq("tg_user_id", userId).is("used_at", null).limit(1);
+  return Boolean(data?.length);
+}
+
+// Выдать талон из черновика по такой оплате. null — оплаты нет.
+async function redeemTicketCredit(userId: number) {
+  const { data, error } = await supabase.rpc("redeem_ticket_payment", { p_user_id: userId });
+  if (error) throw error;
+  return data?.[0] ?? null;
+}
+
+const paidLabel = (t: any) =>
+  t.amount_rub ? `Оплачено ${t.amount_rub / 100}₽` : t.is_paid ? `Оплачено ${t.amount_stars}⭐` : "Тест 🆓";
 
 async function setStatus(id: number, status: string) {
   const patch: Record<string, unknown> = { status };
@@ -314,7 +335,7 @@ async function notifyAdmins(ticket: any, photoFileId: string) {
   const caption =
     `🔔 <b>Новый в очереди</b>\n` +
     `Талон #${ticket.id} · ${rowName(ticket)}\n` +
-    (ticket.is_paid ? `Оплачено ${ticket.amount_stars}⭐` : "Тест 🆓") +
+    paidLabel(ticket) +
     (ticket.comment ? `\n💬 ${esc(ticket.comment)}` : "");
   for (const adminId of ADMIN_IDS) {
     if (adminId === ticket.tg_user_id) continue; // не шлём тому, кто сам взял талон
@@ -323,6 +344,15 @@ async function notifyAdmins(ticket: any, photoFileId: string) {
       reply_markup: { inline_keyboard: [[rateButton(ticket.id)]] },
     });
   }
+}
+
+// Оплаченный талон выдан: сообщить человеку место в очереди и позвать админов.
+async function announcePaidTicket(chatId: number, t: any) {
+  const pos = await positionInQueue(t.id);
+  await send(chatId,
+    `Оплата прошла ✅\n\n🎫 VIP-талон <b>#${t.id}</b> твой!\nПозиция в очереди: <b>${pos}</b>.\n\nЖди вызова в прямом эфире 🔴`,
+    { reply_markup: mainKb });
+  await notifyAdmins(t, t.photo_file_id);
 }
 
 // Завершить заявку из черновика: тест -> сразу в очередь, платно -> счёт
@@ -337,14 +367,30 @@ async function submitDraft(from: any, chatId: number, draft: any) {
     await notifyAdmins(t, draft.photo_file_id);
     return;
   }
+  // Уже заплатил через Tribute (оплата пришла раньше фото) — талон сразу.
+  const prepaid = await redeemTicketCredit(from.id);
+  if (prepaid) return announcePaidTicket(chatId, prepaid);
+
   // Платный режим: выставляем счёт. Фото/коммент остаются в черновике до оплаты.
   await tg("sendInvoice", {
     chat_id: chatId,
     title: "VIP-талон на рейт",
-    description: `Проход без очереди на рейт внешности в прямом эфире. Стоимость: ${TICKET_PRICE_STARS}⭐️.`,
+    description: `Проход без очереди на рейт внешности в прямом эфире. Стоимость: ${TICKET_PRICE_TEXT}.` +
+      (TRIBUTE_TICKET_LINK ? " Рублями — через Tribute, плати с этого же аккаунта Telegram." : ""),
     payload: "rate",
     currency: "XTR",
     prices: [{ label: "VIP-талон", amount: TICKET_PRICE_STARS }],
+    // Своя клавиатура у счёта: первой обязана идти кнопка pay.
+    ...(TRIBUTE_TICKET_LINK
+      ? {
+        reply_markup: {
+          inline_keyboard: [
+            [{ text: `Оплатить ${TICKET_PRICE_STARS}⭐`, pay: true }],
+            [{ text: `Оплатить ${TICKET_PRICE_RUB}₽ (карта / СБП)`, url: TRIBUTE_TICKET_LINK }],
+          ],
+        },
+      }
+      : {}),
   });
 }
 
@@ -830,11 +876,7 @@ async function handleUpdate(update: any) {
     }
     const t = await createTicket(from, draft.photo_file_id, true, sp.total_amount, sp.telegram_payment_charge_id, draft.comment);
     await deleteDraft(from.id);
-    const pos = await positionInQueue(t.id);
-    await send(chatId,
-      `Оплата прошла ✅\n\n🎫 VIP-талон <b>#${t.id}</b> твой!\nПозиция в очереди: <b>${pos}</b>.\n\nЖди вызова в прямом эфире 🔴`,
-      { reply_markup: mainKb });
-    await notifyAdmins(t, draft.photo_file_id);
+    await announcePaidTicket(chatId, t);
     return;
   }
 
@@ -871,6 +913,10 @@ async function handleUpdate(update: any) {
       }
       return;
     }
+    if (await hasTicketCredit(from.id)) {
+      await send(chatId, "Рейт без очереди уже оплачен ✅ Пришли <b>фото</b>, которое будем рейтить 📸", { reply_markup: mainKb });
+      return;
+    }
     await send(chatId, "Отлично! Теперь пришли <b>фото</b>, которое будем рейтить 📸", { reply_markup: mainKb });
     return;
   }
@@ -896,7 +942,7 @@ async function handleCommand(cmd: string, chatId: number, from: any, arg = "", r
       await setMenuButton(chatId);
       await send(chatId,
         "Устал ждать своей <b>очереди</b>?\n\n" +
-        `Купи <b>рейт без очереди</b> на стриме за ${TICKET_PRICE_STARS}⭐️\n\n` +
+        `Купи <b>рейт без очереди</b> на стриме за ${TICKET_PRICE_TEXT}\n\n` +
         "Жми кнопку «<b>Рейт без очереди</b>⚡️»\n\n" +
         `Или получи <b>ИИ-рейтинг по фото</b> прямо сейчас — ${AI_RATE_STARS}⭐ или ${AI_RATE_RUB}₽ 📊`,
         { reply_markup: mainKb });
@@ -946,7 +992,7 @@ async function handleCommand(cmd: string, chatId: number, from: any, arg = "", r
       let pos = 0;
       for (const r of rows) {
         if (r.status === "serving") lines.push(`🔴 <b>СЕЙЧАС</b> — #${r.id} · ${rowName(r)}`);
-        else { pos++; lines.push(`${pos}. #${r.id} · ${rowName(r)} ${r.is_paid ? "⭐" : "🆓"}`); }
+        else { pos++; lines.push(`${pos}. #${r.id} · ${rowName(r)} ${r.amount_rub ? "₽" : r.is_paid ? "⭐" : "🆓"}`); }
       }
       lines.push("\n/next — вызвать следующего, /clear — очистить");
       await send(chatId, lines.join("\n"));
@@ -963,7 +1009,7 @@ async function handleCommand(cmd: string, chatId: number, from: any, arg = "", r
         chat_id: chatId,
         photo: nxt.photo_file_id,
         parse_mode: "HTML",
-        caption: `🔴 <b>Следующий на рейте</b>\nТалон #${nxt.id} · ${rowName(nxt)}\n${nxt.is_paid ? "Оплачено ⭐" : "Тест 🆓"}` +
+        caption: `🔴 <b>Следующий на рейте</b>\nТалон #${nxt.id} · ${rowName(nxt)}\n${paidLabel(nxt)}` +
           (nxt.comment ? `\n💬 ${esc(nxt.comment)}` : "") +
           `\n\n/next — следующий · /done — закрыть`,
         reply_markup: {
@@ -1029,15 +1075,17 @@ async function handleCommand(cmd: string, chatId: number, from: any, arg = "", r
       return;
     }
     case "/stats": {
-      const { data } = await supabase.from("rate_tickets").select("status, amount_stars");
+      const { data } = await supabase.from("rate_tickets").select("status, amount_stars, amount_rub");
       const c: Record<string, number> = { waiting: 0, serving: 0, done: 0, cancelled: 0 };
       let stars = 0;
+      let kopecks = 0;
       for (const r of data || []) {
         c[r.status] = (c[r.status] || 0) + 1;
         stars += r.amount_stars || 0;
+        kopecks += r.amount_rub || 0;
       }
       const usd = (stars * 0.014).toFixed(2); // 80 клиентов × 50⭐ = 4000⭐ ≈ $56 -> $0.014/⭐
-      await send(chatId, `<b>Статистика:</b>\nВ очереди: ${c.waiting}\nНа рейте: ${c.serving}\nОбслужено: ${c.done}\nОтменено: ${c.cancelled}\n\n💰 Собрано: <b>${stars}⭐</b> (≈ $${usd})`);
+      await send(chatId, `<b>Статистика:</b>\nВ очереди: ${c.waiting}\nНа рейте: ${c.serving}\nОбслужено: ${c.done}\nОтменено: ${c.cancelled}\n\n💰 Собрано: <b>${stars}⭐</b> (≈ $${usd})` + (kopecks ? `\n💳 Через Tribute: <b>${kopecks / 100}₽</b>` : ""));
       return;
     }
   }
