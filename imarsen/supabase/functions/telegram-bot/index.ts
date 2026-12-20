@@ -2,7 +2,7 @@
 //
 // Бесплатно, serverless: Telegram при каждом апдейте дёргает эту функцию.
 // Флоу пользователя: /start -> кнопка «Получить талон 🎫» -> прислал фото ->
-//   (тест-режим: талон сразу | платно: 50⭐ или 80₽ через Tribute) -> номер в очереди.
+//   (тест-режим: талон сразу | платно: 90⭐ или 100₽ через Tribute) -> номер в очереди.
 // ИИ-рейтинг: кнопка «📊 ИИ-рейтинг по фото» -> фото -> 100⭐ или 100₽ (Tribute) ->
 //   кнопка «Открыть рейтинг» (страница /rate?order=<id> мини-аппа).
 // Флоу блогера (админа): /queue /next /rate /done /skip /clear /stats /soon /paid
@@ -13,8 +13,8 @@ import { createClient } from "jsr:@supabase/supabase-js@2";
 
 // --- Конфиг (не секретный; меняется передеплоем) ---
 const PAID_MODE = true; // false = тест (талон бесплатно), true = оплата звёздами
-const TICKET_PRICE_STARS = 50; // цена талона в звёздах
-const TICKET_PRICE_RUB = 80; // цена талона в рублях (товар в Tribute, та же цена — в tribute-webhook)
+const TICKET_PRICE_STARS = 90; // цена талона в звёздах
+const TICKET_PRICE_RUB = 100; // цена талона в рублях (такая же должна стоять у товара в Tribute)
 const ADMIN_IDS: number[] = [7256107332, 915335079]; // Telegram ID блогера/админов
 
 // Платная группа (с темами): подписка звёздами через бота, см. «Платная группа» ниже.
@@ -50,7 +50,8 @@ const WEBAPP_URL = Deno.env.get("WEBAPP_URL") ?? "https://imarsen-89-e062.vercel
 // Ссылка на цифровой товар «ИИ-рейтинг» за 100₽ в Tribute. Не секрет: её видит каждый покупатель.
 // Можно переопределить секретом TRIBUTE_PRODUCT_LINK, не трогая код.
 const TRIBUTE_PRODUCT_LINK = Deno.env.get("TRIBUTE_PRODUCT_LINK") ?? "https://web.tribute.tg/p/NaS";
-// Ссылка на второй товар Tribute — «Рейт без очереди» за 80₽. Пусто — рублёвая оплата талона не показывается.
+// Ссылка на второй товар Tribute — «Рейт без очереди» за 100₽. Пусто — рублёвая оплата
+// талона не показывается. По этому же секрету tribute-webhook узнаёт товар.
 const TRIBUTE_TICKET_LINK = Deno.env.get("TRIBUTE_TICKET_LINK") ?? "";
 const TICKET_PRICE_TEXT = `${TICKET_PRICE_STARS}⭐️` + (TRIBUTE_TICKET_LINK ? ` или ${TICKET_PRICE_RUB}₽` : "");
 

@@ -5,9 +5,9 @@
 // new_digital_product. Мы проверяем подпись, находим заказ этого человека в
 // ai_rate_orders и отмечаем его оплаченным, а бот присылает кнопку рейтинга.
 //
-// Второй товар — «Рейт без очереди» за 80₽: оплата пишется в rate_ticket_payments,
+// Второй товар — «Рейт без очереди» за 100₽: оплата пишется в rate_ticket_payments,
 // и человек получает талон в очередь на стрим (сразу, если фото уже прислал).
-// Товары различаем по ID, а пока он не задан — по цене: ровно 80₽ — талон, от 100₽ — ИИ.
+// Цена у товаров одинаковая, поэтому различаем по ID: он зашит в ссылку на товар.
 //
 // Деплой: verify_jwt = false (Tribute не знает ключей Supabase, защита — подпись).
 // URL функции вписать в Tribute: Настройки -> API Keys -> Webhook URL.
@@ -20,7 +20,7 @@
 //                        Пока не задан, засчитывается любая покупка цифрового
 //                        товара от 100₽. Если у тебя в Tribute несколько
 //                        цифровых товаров — обязательно задай.
-//   TRIBUTE_TICKET_PRODUCT_ID — необязательно: то же для товара за 80₽.
+//   TRIBUTE_TICKET_LINK — ссылка на товар «Рейт без очереди» (тот же секрет читает telegram-bot)
 //   BOT_TOKEN          — токен бота, чтобы написать покупателю
 // SUPABASE_URL и SUPABASE_SERVICE_ROLE_KEY Supabase подставляет сам.
 import { createClient } from "jsr:@supabase/supabase-js@2";
@@ -29,15 +29,26 @@ const TRIBUTE_API_KEY = Deno.env.get("TRIBUTE_API_KEY") ?? "";
 const TRIBUTE_PRODUCT_ID = Number(Deno.env.get("TRIBUTE_PRODUCT_ID") ?? 0) || 0;
 // 100₽ в копейках — Tribute присылает сумму в минимальных единицах.
 const MIN_AMOUNT_KOPECKS = 100 * 100;
-// «Рейт без очереди»: цена товара должна совпадать с TICKET_PRICE_RUB в telegram-bot.
-const TRIBUTE_TICKET_PRODUCT_ID = Number(Deno.env.get("TRIBUTE_TICKET_PRODUCT_ID") ?? 0) || 0;
-const TICKET_AMOUNT_KOPECKS = 80 * 100;
+// ID товара «Рейт без очереди». Пусто — ссылка не задана, талоны за рубли не продаются.
+const TICKET_PRODUCT_IDS = productIdsFromLink(Deno.env.get("TRIBUTE_TICKET_LINK") ?? "");
 const ADMIN_IDS: number[] = [7256107332, 915335079]; // те же, что в telegram-bot
 const BOT_TOKEN = Deno.env.get("BOT_TOKEN")!;
 const WEBAPP_URL = (Deno.env.get("WEBAPP_URL") ?? "https://imarsen-89-e062.vercel.app").replace(/\/+$/, "");
 const supabase = createClient(Deno.env.get("SUPABASE_URL")!, Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!);
 
 const enc = new TextEncoder();
+
+// Хвост ссылки web.tribute.tg/p/<код> или ?startapp=p<код> — ID товара в base62.
+// Примеры в документации Tribute расходятся в порядке букв (f6 = 2548 — сначала
+// заглавные, 7m = 456 — сначала строчные), поэтому берём оба варианта.
+function productIdsFromLink(link: string): number[] {
+  const code = /(?:\/p\/|startapp=p)([0-9A-Za-z]+)/.exec(link)?.[1];
+  if (!code) return [];
+  const upper = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+  const lower = upper.toLowerCase();
+  return ["0123456789" + upper + lower, "0123456789" + lower + upper]
+    .map((abc) => [...code].reduce((id, ch) => id * 62 + abc.indexOf(ch), 0));
+}
 
 async function hmacSha256(key: string, data: string): Promise<Uint8Array> {
   const k = await crypto.subtle.importKey("raw", enc.encode(key), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
@@ -84,14 +95,7 @@ function paymentRef(body: any): string {
   return `tribute:${p.purchase_id ?? p.id ?? `${Number(p.telegram_user_id)}:${body.created_at}`}`;
 }
 
-function isTicketPurchase(p: any): boolean {
-  const productId = Number(p.product_id);
-  if (TRIBUTE_TICKET_PRODUCT_ID) return productId === TRIBUTE_TICKET_PRODUCT_ID;
-  if (TRIBUTE_PRODUCT_ID && productId === TRIBUTE_PRODUCT_ID) return false;
-  return String(p.currency ?? "").toUpperCase() === "RUB" && Number(p.amount) === TICKET_AMOUNT_KOPECKS;
-}
-
-// «Рейт без очереди» за 80₽: записать оплату и, если фото уже есть, сразу выдать талон.
+// «Рейт без очереди» за 100₽: записать оплату и, если фото уже есть, сразу выдать талон.
 async function onTicketPurchase(body: any) {
   const p = body.payload ?? {};
   const userId = Number(p.telegram_user_id);
@@ -163,7 +167,7 @@ async function onPurchase(body: any) {
   const p = body.payload ?? {};
   const userId = Number(p.telegram_user_id);
   console.log(`tribute purchase product_id=${p.product_id} amount=${p.amount} ${p.currency}`);
-  if (isTicketPurchase(p)) return onTicketPurchase(body);
+  if (TICKET_PRODUCT_IDS.includes(Number(p.product_id))) return onTicketPurchase(body);
   if (TRIBUTE_PRODUCT_ID) {
     if (Number(p.product_id) !== TRIBUTE_PRODUCT_ID) {
       console.log("tribute: другой товар, пропускаю");
