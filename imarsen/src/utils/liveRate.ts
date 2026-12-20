@@ -17,7 +17,6 @@ import {
 
 /** Точки, которых нет в IDX анализатора. */
 export const EXTRA_IDX = {
-  noseBridge: 168,
   rLidBottom: 145,
   lLidBottom: 374,
   rIrisRing: [469, 470, 471, 472],
@@ -122,8 +121,6 @@ export type RateResult = {
   palpebral: number;
   midface: number;
   eyeColor: EyeColor;
-  /** Линия роста волос, y в долях высоты кадра; null — не нашлась. */
-  hairlineY: number | null;
 };
 
 function rateExtra(key: ExtraKey, value: number): RateRow {
@@ -198,67 +195,6 @@ function pupilsOf(lm: Point[], ar = 1) {
     r: iris ? p(IDX.rIris) : mid(p(IDX.rOuter), p(IDX.rInner)),
     l: iris ? p(IDX.lIris) : mid(p(IDX.lOuter), p(IDX.lInner)),
   };
-}
-
-/**
- * Линия роста волос. Нейросеть её не отмечает (верхняя точка сетки — середина
- * лба), поэтому ищем по пикселям: идём от верха сетки вверх по средней линии
- * лица и ждём, когда цвет устойчиво уйдёт от цвета кожи лба. Цвет кожи
- * подстраиваем по ходу — на лбу бывает градиент света.
- *
- * Вернёт y в долях высоты кадра или null, если перехода не нашлось (лысина,
- * волосы в цвет кожи, лоб упирается в край кадра) — тогда верхняя треть
- * рисуется до верха сетки пунктиром.
- */
-export function detectHairline(img: ImageData, lm: Point[]): number | null {
-  const { width: w, height: h, data } = img;
-  const P = (i: number) => ({ x: lm[i].x * w, y: lm[i].y * h });
-  const top = P(IDX.foreheadTop), glab = P(IDX.glabella), chin = P(IDX.chin);
-  // Направление «вверх по лицу» — от глабеллы к верху лба (учитывает наклон головы).
-  let dx = top.x - glab.x, dy = top.y - glab.y;
-  const len = Math.hypot(dx, dy) || 1;
-  dx /= len; dy /= len;
-  const faceH = Math.hypot(chin.x - glab.x, chin.y - glab.y);
-  const half = Math.max(2, Math.round(faceH * 0.03)); // полуширина полосы усреднения
-
-  // Средний цвет полоски поперёк средней линии в точке (x, y).
-  const sample = (x: number, y: number): [number, number, number] | null => {
-    let r = 0, g = 0, b = 0, n = 0;
-    for (let k = -half; k <= half; k++) {
-      const sx = Math.round(x - dy * k), sy = Math.round(y + dx * k);
-      if (sx < 0 || sy < 0 || sx >= w || sy >= h) continue;
-      const o = (sy * w + sx) * 4;
-      r += data[o]; g += data[o + 1]; b += data[o + 2]; n++;
-    }
-    return n ? [r / n, g / n, b / n] : null;
-  };
-
-  // Эталон кожи — переносица и межбровье: там кожа открыта всегда. Верх сетки
-  // не годится — при чёлке он уже на волосах.
-  const bridge = P(EXTRA_IDX.noseBridge);
-  const a = sample(bridge.x, bridge.y), b = sample(glab.x, glab.y);
-  if (!a || !b) return null;
-  let skin: [number, number, number] = [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2, (a[2] + b[2]) / 2];
-  // Идём от межбровья: так находится и чёлка, опущенная ниже верха сетки.
-  const maxSteps = Math.round(faceH * 1.1);
-  const THRESH = 42; // расстояние в RGB, после которого это уже не кожа
-  const NEED = Math.max(4, Math.round(faceH * 0.015)); // столько шагов подряд
-  let run = 0, runStart = 0;
-  for (let s = 0; s < maxSteps; s++) {
-    const x = glab.x + dx * s, y = glab.y + dy * s;
-    if (y < 1) return null;
-    const c = sample(x, y);
-    if (!c) return null;
-    const d = Math.hypot(c[0] - skin[0], c[1] - skin[1], c[2] - skin[2]);
-    if (d > THRESH) {
-      if (run === 0) runStart = s;
-      if (++run >= NEED) return (glab.y + dy * runStart) / h;
-    } else {
-      run = 0;
-      skin = [skin[0] * 0.9 + c[0] * 0.1, skin[1] * 0.9 + c[1] * 0.1, skin[2] * 0.9 + c[2] * 0.1];
-    }
-  }
-  return null;
 }
 
 /**
@@ -343,7 +279,6 @@ export function buildRateRows(m: Metrics, lm: Point[], aspect: number, img: Imag
   };
   const { lowerThird, palpebral, midface } = measureExtras(lm, ar);
   const eyeColor = img ? detectEyeColor(img, lm) : null;
-  const hairlineY = img ? detectHairline(img, lm) : null;
 
   const rows: RateRow[] = ROW_ORDER.map((key) => {
     if (key === 'lowerThird') return rateExtra(key, lowerThird);
@@ -362,7 +297,7 @@ export function buildRateRows(m: Metrics, lm: Point[], aspect: number, img: Imag
       };
     return fromAnalyzer(key);
   });
-  return { rows, lowerThird, palpebral, midface, eyeColor, hairlineY };
+  return { rows, lowerThird, palpebral, midface, eyeColor };
 }
 
 /**
@@ -439,7 +374,6 @@ export const LINE_COLORS = {
   tilt: '#ed1c24',
   midface: '#8b0d1a',
   chinPhiltrum: '#22b14c',
-  upperThird: '#a349a4',
   lips: '#00a2e8',
   esr: '#ff7f27',
   eyeMouth: '#b97a57',
@@ -474,7 +408,6 @@ export function drawRateOverlay(
   lm: Point[],
   w: number,
   h: number,
-  hairlineY: number | null = null,
 ) {
   const scale = Math.max(w, h) / 720;
   const lw = (k: number) => Math.max(1.5, k * scale);
@@ -509,8 +442,6 @@ export function drawRateOverlay(
   const lidY = (p(IDX.rLidTop).y + p(IDX.lLidTop).y) / 2;
   const sn = p(IDX.subnasale);
   const chin = p(IDX.chin);
-  const glab = p(IDX.glabella);
-  const top = p(IDX.foreheadTop);
   const ui = p(IDX.upperLipInner), li = p(IDX.lowerLipInner), lo = p(IDX.lowerLipOuter);
   const bowY = (p(IDX.rBowPeak).y + p(IDX.lBowPeak).y) / 2;
   const mouthC = mid2(ui, li);
@@ -529,15 +460,6 @@ export function drawRateOverlay(
   stroke(LINE_COLORS.midface, 3,
     hline(lidY, zL.x, zR.x), hline(sn.y, zL.x, zR.x),
     [{ x: zL.x, y: lidY }, { x: zL.x, y: sn.y }], [{ x: zR.x, y: lidY }, { x: zR.x, y: sn.y }]);
-
-  // Верхняя треть — фиолетовая вертикаль по середине лба: от верха средней
-  // зоны до линии роста волос, с чертой на линии волос. Если линия волос не
-  // нашлась, ведём до верха сетки пунктиром.
-  const upX = (top.x + glab.x) / 2;
-  const hairY = hairlineY !== null ? hairlineY * h : top.y;
-  if (hairlineY === null) ctx.setLineDash([6 * scale, 5 * scale]);
-  stroke(LINE_COLORS.upperThird, 3, [{ x: upX, y: lidY }, { x: upX, y: hairY }], hline(hairY, zL.x, zR.x));
-  ctx.setLineDash([]);
 
   // Ширина челюсти: w1 — по скулам (чёрная), w2 — по углам челюсти (жёлтая).
   stroke(LINE_COLORS.bigonialW1, 3, [rZ, lZ]);

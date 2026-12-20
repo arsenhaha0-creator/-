@@ -123,7 +123,7 @@ export default function RatePage() {
         const ctx = c.getContext('2d');
         if (!ctx) continue;
         ctx.drawImage(off, 0, 0);
-        if (marked) drawRateOverlay(ctx, lm, w, h, r.hairlineY);
+        if (marked) drawRateOverlay(ctx, lm, w, h);
       }
       setRows(r.rows);
       setState({ kind: 'done' });
